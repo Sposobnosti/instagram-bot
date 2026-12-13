@@ -385,9 +385,22 @@ async def trial_handle_dm(sender_id: str, text: str) -> bool:
     # по нику ищем, только если в сообщении есть почта — чтобы не дёргать Instagram на каждое сообщение
     d, keys = await trial_lookup(sender_id, by_username=bool(EMAIL_RE.search(text)))
     if not d:
+        # Почта пришла, но мы не нашли, по какому слову человек писал, —
+        # не теряем: сообщаем Владу, чтобы открыл вручную.
+        m0 = EMAIL_RE.search(text)
+        if m0 and not match_trigger_group(text):
+            un = await get_ig_username(sender_id)
+            logger.warning("Почта без ожидания пробной практики: %s (%s)", m0.group(0), un)
+            await send_telegram_alert(f"📩 Instagram: человек прислал почту, но бот не понял, к какой практике.\n"
+                                      f"Почта: {m0.group(0)}\nInstagram: @{un or sender_id}\nТекст: {text[:300]}\n"
+                                      "Если писал ПОЛЕ или СОН — открой практику вручную.")
         return False
     group = d.get("g")
     m = EMAIL_RE.search(text)
+    if not m and match_trigger_group(text):
+        # Человек написал другое кодовое слово (например «послание») —
+        # отвечаем на него как обычно, а практика ждёт почту дальше.
+        return False
     if not m:
         # один раз мягко просим почту, если человек ответил без неё
         nk = f"trialnudge:{sender_id}"
