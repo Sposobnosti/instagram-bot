@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from pathlib import Path
 
@@ -27,6 +28,12 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import RedirectResponse
 
 from config import (
+    TRIAL_GROUPS,
+    SITE_API_URL,
+    SITE_TRIAL_KEY,
+    trial_after_text,
+    TRIAL_ASK_EMAIL,
+    TRIAL_FAIL,
     VERIFY_TOKEN,
     PAGE_ACCESS_TOKEN,
     IG_USER_ID,
@@ -315,6 +322,109 @@ async def receive_webhook(request: Request):
     return Response(status_code=200)
 
 
+
+# ---------------------------------------------------------------------------
+# Пробные практики (ПОЛЕ, СОН…): запоминаем, кто написал слово, ждём почту,
+# открываем доступ на сайте и отправляем второе сообщение.
+# ---------------------------------------------------------------------------
+_trial_pending: dict = {}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+TG_RE = re.compile(r"(?:t\.me/|telegram\.me/|@)([A-Za-z0-9_]{4,32})")
+
+
+async def trial_remember(user_id: str | None, username: str | None, group: str):
+    val = json.dumps({"g": group, "u": username or ""})
+    for k in ([f"trial:{user_id}"] if user_id else []) + ([f"trial:u:{username.lower()}"] if username else []):
+        _trial_pending[k] = val
+        await _kv("SET", k, val, "EX", 14 * 86400)
+
+
+async def _trial_get(key: str):
+    v = _trial_pending.get(key) or await _kv("GET", key)
+    try:
+        return json.loads(v) if v else None
+    except Exception:
+        return None
+
+
+async def get_ig_username(igsid: str) -> str | None:
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(f"{GRAPH_API_BASE}/{igsid}", params={"fields": "username"}, headers=AUTH_HEADERS)
+        if r.status_code == 200:
+            return r.json().get("username")
+    except httpx.HTTPError:
+        pass
+    return None
+
+
+async def trial_lookup(sender_id: str, by_username: bool = True):
+    """Ждём ли мы от этого человека почту: (данные, ключи для удаления) или (None, [])."""
+    d = await _trial_get(f"trial:{sender_id}")
+    if d:
+        keys = [f"trial:{sender_id}"] + ([f"trial:u:{d['u'].lower()}"] if d.get("u") else [])
+        return d, keys
+    if not by_username:
+        return None, []
+    un = await get_ig_username(sender_id)
+    if un:
+        d = await _trial_get(f"trial:u:{un.lower()}")
+        if d:
+            d["u"] = d.get("u") or un
+            return d, [f"trial:u:{un.lower()}", f"trial:{sender_id}"]
+    return None, []
+
+
+async def trial_forget(keys):
+    for k in keys:
+        _trial_pending.pop(k, None)
+        await _kv("DEL", k)
+
+
+async def trial_handle_dm(sender_id: str, text: str) -> bool:
+    """True — сообщение обработано как ответ с почтой (или напоминание прислать почту)."""
+    # по нику ищем, только если в сообщении есть почта — чтобы не дёргать Instagram на каждое сообщение
+    d, keys = await trial_lookup(sender_id, by_username=bool(EMAIL_RE.search(text)))
+    if not d:
+        return False
+    group = d.get("g")
+    m = EMAIL_RE.search(text)
+    if not m:
+        # один раз мягко просим почту, если человек ответил без неё
+        nk = f"trialnudge:{sender_id}"
+        if not await already_sent_trigger_group(nk) and len(text) < 300:
+            await mark_trigger_group_sent(nk)
+            await send_direct_message(sender_id, {"text": TRIAL_ASK_EMAIL})
+            return True
+        return False
+    email = m.group(0).strip(".").lower()
+    rest = (text[:m.start()] + " " + text[m.end():]).strip()
+    tg = TG_RE.search(rest)
+    contact = ("@" + tg.group(1)) if tg else re.sub(r"\s+", " ", rest).strip(" ,.;:-")[:80]
+    res = None
+    if SITE_TRIAL_KEY:
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                r = await client.post(f"{SITE_API_URL}/api/trial", headers={"X-Trial-Key": SITE_TRIAL_KEY},
+                                      json={"code": group, "email": email, "contact": contact, "ig": d.get("u") or ""})
+            if r.status_code == 200 and r.json().get("ok"):
+                res = r.json()
+            else:
+                logger.error("Сайт не открыл пробную практику: %s %s", r.status_code, r.text[:300])
+        except Exception as e:
+            logger.error("Ошибка запроса к сайту (пробная практика): %s", e)
+    await send_typing_indicator(sender_id)
+    if res:
+        await trial_forget(keys)
+        await send_direct_message(sender_id, {"text": trial_after_text(group, res)})
+    else:
+        await send_direct_message(sender_id, {"text": TRIAL_FAIL})
+        await send_telegram_alert(f"⚠️ Instagram «{(group or '').upper()}»: не удалось открыть практику автоматически.\n"
+                                  f"Почта: {email}\nКонтакт: {contact or '—'}\nInstagram: @{d.get('u') or '—'}\nОткрой вручную в панели.")
+        await trial_forget(keys)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Обработка Direct-сообщений
 # ---------------------------------------------------------------------------
@@ -338,6 +448,12 @@ async def handle_direct_message(event: dict):
         return
 
     logger.info("Новое сообщение в Direct от %s: %s", sender_id, text)
+
+    # Человек отвечает почтой на сообщение про пробную практику (ПОЛЕ, СОН…)
+    if await trial_handle_dm(sender_id, text):
+        if mid:
+            mark_processed(mid)
+        return
 
     # Определяем, к какой группе триггеров относится текст (послание /
     # способности / чакры), и отвечаем только если сработала хотя бы одна.
@@ -365,6 +481,8 @@ async def handle_direct_message(event: dict):
     # Помечаем ДО отправки: если почти одновременно придут два сообщения с
     # триггером, второе уже увидит отметку и не получит дубль.
     await mark_trigger_group_sent(cooldown_key)
+    if group in TRIAL_GROUPS:
+        await trial_remember(sender_id, None, group)
     await send_typing_indicator(sender_id)
     await send_direct_message(sender_id, build_dm_message(group))
 
@@ -479,6 +597,8 @@ async def handle_comment(value: dict):
         return
 
     await mark_trigger_group_sent(cooldown_key)
+    if group in TRIAL_GROUPS:
+        await trial_remember(from_user, from_username, group)
     reply_text = build_comment_reply(text, from_username, group)
     await reply_to_comment(comment_id, reply_text)
 
