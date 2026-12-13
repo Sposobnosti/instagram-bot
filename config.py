@@ -539,6 +539,23 @@ def trial_after_text(group: str, res: dict) -> str:
     return head + "\n\n" + _TRIAL_TAIL.get(group, "")
 
 
+def trial_after_parts(group: str, res: dict) -> list:
+    """То же второе сообщение, но частями: в Instagram одно сообщение — не больше 1000 знаков."""
+    full = trial_after_text(group, res)
+    tail = _TRIAL_TAIL.get(group, "")
+    head = full[: len(full) - len(tail)].rstrip() if tail and full.endswith(tail) else full
+    parts = [head] + ([tail] if tail and head != full else [])
+    out = []
+    for p in parts:
+        while len(p) > 950:
+            cut = p.rfind("\n", 0, 950)
+            cut = cut if cut > 200 else 950
+            out.append(p[:cut].rstrip()); p = p[cut:].lstrip()
+        if p:
+            out.append(p)
+    return out
+
+
 TRIAL_ASK_EMAIL = ("Чтобы открыть практику, пришлите, пожалуйста, вашу почту — например, name@mail.ru 🙏\n"
                    "Если есть Telegram — допишите ник.")
 TRIAL_FAIL = ("Спасибо 🙏 Получил вашу почту. Сейчас открыть доступ автоматически не получилось — "

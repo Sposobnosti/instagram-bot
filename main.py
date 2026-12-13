@@ -32,6 +32,7 @@ from config import (
     SITE_API_URL,
     SITE_TRIAL_KEY,
     trial_after_text,
+    trial_after_parts,
     TRIAL_ASK_EMAIL,
     TRIAL_FAIL,
     VERIFY_TOKEN,
@@ -428,7 +429,14 @@ async def trial_handle_dm(sender_id: str, text: str) -> bool:
     await send_typing_indicator(sender_id)
     if res:
         await trial_forget(keys)
-        await send_direct_message(sender_id, {"text": trial_after_text(group, res)})
+        ok_all = True
+        for i, part in enumerate(trial_after_parts(group, res)):
+            if i:
+                await asyncio.sleep(1.5)
+            ok_all = (await send_direct_message(sender_id, {"text": part})) and ok_all
+        if not ok_all:
+            await send_telegram_alert(f"⚠️ Instagram «{(group or '').upper()}»: доступ открыт, но сообщение человеку не дошло.\n"
+                                      f"Instagram: @{d.get('u') or sender_id}\nПочта: {email}\nКод: {res.get('code') or '—'}\nНапиши ему вручную.")
     else:
         await send_direct_message(sender_id, {"text": TRIAL_FAIL})
         await send_telegram_alert(f"⚠️ Instagram «{(group or '').upper()}»: не удалось открыть практику автоматически.\n"
@@ -552,12 +560,14 @@ async def send_direct_message(recipient_id: str, message: dict):
             resp = await client.post(url, json=payload, headers=AUTH_HEADERS)
             if resp.status_code != 200:
                 logger.error("Ошибка отправки Direct-сообщения: %s", resp.text)
-            else:
-                logger.info("Ответ в Direct отправлен пользователю %s", recipient_id)
+                return False
+            logger.info("Ответ в Direct отправлен пользователю %s", recipient_id)
+            return True
     except httpx.HTTPError as e:
         # Сетевая ошибка не должна ронять обработчик webhook — иначе Meta
         # получит 500 и повторно пришлёт то же событие, вызывая дубли.
         logger.error("Сетевая ошибка при отправке Direct-сообщения: %s", e)
+        return False
 
 
 # ---------------------------------------------------------------------------
