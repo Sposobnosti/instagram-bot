@@ -154,6 +154,8 @@ TRIGGER_RE_POLE = re.compile(r"(?<![а-яё])поле(?![а-яё])", re.IGNORECA
 # Кодовое слово «СОН» из рилса «Вещие сны» — только отдельное слово «сон»
 # (не «сонный», «сонник», «бессонница»)
 TRIGGER_RE_SON = re.compile(r"(?<![а-яё])сон(?![а-яё])", re.IGNORECASE)
+# Кодовое слово «ДЕМО» из сторис про оплату частями — ссылка на демо-кабинет
+TRIGGER_RE_DEMO = re.compile(r"(?<![а-яёa-z])(демо|demo)(?![а-яёa-z])", re.IGNORECASE)
 
 TRIGGER_KEYWORDS_CHAKRY = [
     "чакр",         # чакры, чакра, чакрам, чакрах — все формы
@@ -178,6 +180,8 @@ def match_trigger_group(text: str) -> str | None:
         return "pole"
     if TRIGGER_RE_SON.search(lowered):
         return "son"
+    if TRIGGER_RE_DEMO.search(lowered):
+        return "demo"
     if any(k in lowered for k in TRIGGER_KEYWORDS_SPINA):
         return "spina"
     if any(k in lowered for k in TRIGGER_KEYWORDS_CHAKRY):
@@ -239,6 +243,7 @@ MATRICA_LINK = _site("/Matrix.html", "matrica")
 KURS_LINK = _site("/Raskrytie.html", "kurs")
 SESSIA_LINK = _site("/Session.html", "sessia")
 OTZYVY_LINK = _site("/#reviews", "otzyvy")
+DEMO_LINK = _site("/Cabinet-demo.html", "demo")
 
 # В каждом ответе — ОДНА ссылка: когда ссылок несколько, человек часто жмёт
 # последнюю и уходит не туда.
@@ -386,6 +391,23 @@ DM_TEXT_VARIANTS_SON = [
     ),
 ]
 
+DM_TEXT_VARIANTS_DEMO = [
+    (
+        "Привет 🤍 Вот демо-кабинет моей школы — там открыты все курсы: "
+        "каждый урок и практика с обложкой и началом текста. Посмотрите, как устроено обучение изнутри ⬇️\n\n"
+        f"{DEMO_LINK}\n\n"
+        "Обучение «Про Раскрытие» теперь можно оплачивать частями — по 10 000 ₽ в месяц. "
+        "Если что-то откликнется — напишите мне сюда, подскажу, с чего начать 🪽"
+    ),
+    (
+        "Привет 🪽 Держите демо-кабинет — в нём видно все курсы и уроки школы, "
+        "как они устроены и что в них внутри ⬇️\n\n"
+        f"{DEMO_LINK}\n\n"
+        "«Про Раскрытие» можно проходить с оплатой частями: платите только за тот месяц, который проходите сейчас. "
+        "Напишите, какой курс вам откликнулся 🤍"
+    ),
+]
+
 DM_TEXT_VARIANTS_OTZYVY = [
     (
         "Привет 🤍 Отзывы учеников разных потоков — что меняется у людей "
@@ -412,6 +434,7 @@ DM_TEXT_VARIANTS = {
     "otzyvy": DM_TEXT_VARIANTS_OTZYVY,
     "pole": DM_TEXT_VARIANTS_POLE,
     "son": DM_TEXT_VARIANTS_SON,
+    "demo": DM_TEXT_VARIANTS_DEMO,
 }
 
 
@@ -482,6 +505,13 @@ COMMENT_REPLY_BY_GROUP["son"] = [
     "Уже в личных сообщениях ✨ Напишите потом, что приснилось",
 ]
 
+COMMENT_REPLY_BY_GROUP["demo"] = [
+    "Отправил ссылку в личные сообщения 🤍 Загляните",
+    "Демо-кабинет уже у вас в личных сообщениях ✨",
+    "Написал вам в личку 🪽 Проверьте",
+    "Отправил 🤍 Если не видите — посмотрите в папке «Запросы»",
+    "Ссылка уже в личных сообщениях ✨ Смотрите курсы изнутри",
+]
 
 # ---------------------------------------------------------------------------
 # Пробные практики по кодовому слову: человек присылает почту → бот сам
