@@ -1036,3 +1036,31 @@ async def reels_publish(request: Request):
         link = q.json().get("permalink") if q.status_code == 200 else None
         logger.info("Рилс опубликован: %s %s (trial=%s)", mid, link, d.get("trial"))
         return {"ok": True, "media_id": mid, "permalink": link, "trial": d.get("trial")}
+
+
+# ---------------------------------------------------------------------------
+# Статистика рилсов (только чтение) — для аналитики команды.
+# ---------------------------------------------------------------------------
+@app.get("/reels/stats")
+async def reels_stats(request: Request, limit: int = 30):
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    fields = "id,caption,timestamp,permalink,media_type,media_product_type,like_count,comments_count,thumbnail_url"
+    out = []
+    async with httpx.AsyncClient(timeout=60.0) as c:
+        r = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", params={"fields": fields, "limit": min(limit, 100)}, headers=AUTH_HEADERS)
+        if r.status_code != 200:
+            return JSONResponse({"ok": False, "error": r.text[:800]}, status_code=400)
+        for m in r.json().get("data", []):
+            item = {k: m.get(k) for k in ("id", "timestamp", "permalink", "media_product_type", "like_count", "comments_count")}
+            item["caption"] = (m.get("caption") or "")[:160]
+            if m.get("media_product_type") == "REELS":
+                q = await c.get(f"{GRAPH_API_BASE}/{m['id']}/insights",
+                                params={"metric": "views,reach,saved,shares,total_interactions,ig_reels_avg_watch_time,ig_reels_video_view_total_time"},
+                                headers=AUTH_HEADERS)
+                if q.status_code == 200:
+                    item["insights"] = {x["name"]: (x.get("values") or [{}])[0].get("value") for x in q.json().get("data", [])}
+                else:
+                    item["insights_error"] = q.text[:200]
+            out.append(item)
+    return {"ok": True, "media": out}
