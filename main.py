@@ -25,7 +25,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from config import (
     TRIAL_GROUPS,
@@ -980,3 +980,59 @@ async def check_uptime(request: Request):
     mark_replied("uptime_alert")
 
     return {"status": "alert_sent", "down_monitors": names}
+
+
+# ---------------------------------------------------------------------------
+# Публикация рилсов (обычных и пробных) по расписанию.
+# Видео и обложки лежат на VPS и доступны Meta по https://proraskritie.com/...
+# (через Cloudflare). Очередь и время публикации живут на VPS: скрипт
+# /root/reels/publisher.py раз в 5 минут вызывает этот эндпоинт.
+# Защита — тот же общий ключ, что и для пробных практик (X-Trial-Key).
+# ---------------------------------------------------------------------------
+@app.post("/reels/publish")
+async def reels_publish(request: Request):
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    d = await request.json()
+    params = {
+        "media_type": "REELS",
+        "video_url": d["video_url"],
+        "caption": d.get("caption", ""),
+        "share_to_feed": "true" if d.get("share_to_feed", True) else "false",
+    }
+    if d.get("cover_url"):
+        params["cover_url"] = d["cover_url"]
+    if d.get("thumb_offset") is not None:
+        params["thumb_offset"] = str(int(d["thumb_offset"]))
+    if d.get("trial") in ("MANUAL", "SS_PERFORMANCE"):
+        params["trial_params"] = json.dumps({"graduation_strategy": d["trial"]})
+    async with httpx.AsyncClient(timeout=120.0) as c:
+        r = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", data=params, headers=AUTH_HEADERS)
+        if r.status_code != 200:
+            logger.error("Рилс: контейнер не создан: %s", r.text[:500])
+            return JSONResponse({"ok": False, "step": "container", "error": r.text[:800]}, status_code=400)
+        cid = r.json().get("id")
+        deadline = time.time() + 900
+        status = {}
+        while True:
+            await asyncio.sleep(10)
+            s = await c.get(f"{GRAPH_API_BASE}/{cid}", params={"fields": "status_code,status"}, headers=AUTH_HEADERS)
+            status = s.json() if s.status_code == 200 else {"http": s.status_code, "body": s.text[:300]}
+            sc = status.get("status_code")
+            if sc == "FINISHED":
+                break
+            if sc in ("ERROR", "EXPIRED") or time.time() > deadline:
+                logger.error("Рилс: обработка не удалась: %s", status)
+                return JSONResponse({"ok": False, "step": "processing", "container": cid, "status": status}, status_code=400)
+        if d.get("dry_run"):
+            # Проверка без публикации: контейнер создан и обработан, не публикуем (сам истечёт через 24 ч)
+            return {"ok": True, "dry_run": True, "container": cid}
+        p = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish", data={"creation_id": cid}, headers=AUTH_HEADERS)
+        if p.status_code != 200:
+            logger.error("Рилс: публикация не удалась: %s", p.text[:500])
+            return JSONResponse({"ok": False, "step": "publish", "container": cid, "error": p.text[:800]}, status_code=400)
+        mid = p.json().get("id")
+        q = await c.get(f"{GRAPH_API_BASE}/{mid}", params={"fields": "permalink"}, headers=AUTH_HEADERS)
+        link = q.json().get("permalink") if q.status_code == 200 else None
+        logger.info("Рилс опубликован: %s %s (trial=%s)", mid, link, d.get("trial"))
+        return {"ok": True, "media_id": mid, "permalink": link, "trial": d.get("trial")}
