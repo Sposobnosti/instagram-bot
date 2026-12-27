@@ -721,7 +721,7 @@ async def health():
     # алерт). Не забудьте выключить после теста.
     if os.getenv("FORCE_HEALTH_DOWN", "").lower() == "true":
         return Response(status_code=500, content='{"status":"forced_down_for_testing"}')
-    return {"status": "ok", "version": "2026-12-27-pole"}
+    return {"status": "ok", "version": "2026-12-27-pochta"}
 
 
 # ---------------------------------------------------------------------------
