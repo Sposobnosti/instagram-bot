@@ -28,6 +28,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from config import (
+    has_reel_text,
     TRIAL_GROUPS,
     SITE_API_URL,
     SITE_TRIAL_KEY,
@@ -507,7 +508,29 @@ async def handle_direct_message(event: dict):
     await send_direct_message(sender_id, build_dm_message(group))
 
 
-def build_dm_message(group: str) -> dict:
+_reel_captions: dict[str, str] = {}
+
+
+async def get_reel_caption(media_id: str | None) -> str:
+    """Подпись рилса, под которым оставили комментарий (с кэшем). При любой
+    ошибке — пустая строка: тогда уйдёт общий текст, ответ не теряется."""
+    if not media_id:
+        return ""
+    if media_id in _reel_captions:
+        return _reel_captions[media_id]
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(f"{GRAPH_API_BASE}/{media_id}", params={"fields": "caption"}, headers=AUTH_HEADERS)
+        if r.status_code == 200:
+            _reel_captions[media_id] = r.json().get("caption") or ""
+            return _reel_captions[media_id]
+        logger.error("Не удалось получить подпись рилса %s: %s", media_id, r.text[:200])
+    except Exception as e:
+        logger.error("Ошибка при получении подписи рилса %s: %s", media_id, e)
+    return ""
+
+
+def build_dm_message(group: str, caption: str | None = None) -> dict:
     """
     Собирает тело сообщения для Direct под конкретную группу триггера —
     случайный вариант текста из DM_TEXT_VARIANTS в config.py, чтобы при
@@ -517,7 +540,7 @@ def build_dm_message(group: str) -> dict:
     обычный текст без кнопки. Поэтому используется простой текст со
     ссылкой — Instagram сам делает такие ссылки кликабельными в Direct.
     """
-    return {"text": get_dm_text(group)}
+    return {"text": get_dm_text(group, caption)}
 
 
 async def send_typing_indicator(recipient_id: str):
@@ -628,7 +651,9 @@ async def handle_comment(value: dict):
     # человеку полный текст в Direct — через специальный механизм Private
     # Reply (Meta позволяет написать в личку по ID комментария, даже если
     # переписки с этим человеком раньше не было).
-    await send_private_reply_to_comment(comment_id, build_dm_message(group))
+    # Если для этого слова есть текст под конкретный рилс — смотрим, под каким рилсом комментарий.
+    caption = await get_reel_caption((value.get("media") or {}).get("id")) if has_reel_text(group) else ""
+    await send_private_reply_to_comment(comment_id, build_dm_message(group, caption))
 
 
 def build_comment_reply(incoming_text: str, username: str | None = None, group: str | None = None) -> str:
