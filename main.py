@@ -721,7 +721,7 @@ async def health():
     # алерт). Не забудьте выключить после теста.
     if os.getenv("FORCE_HEALTH_DOWN", "").lower() == "true":
         return Response(status_code=500, content='{"status":"forced_down_for_testing"}')
-    return {"status": "ok", "version": "2026-12-27-pochta"}
+    return {"status": "ok", "version": "2026-12-29-mesto"}
 
 
 # ---------------------------------------------------------------------------
@@ -1031,8 +1031,18 @@ async def reels_publish(request: Request):
         params["thumb_offset"] = str(int(d["thumb_offset"]))
     if d.get("trial") in ("MANUAL", "SS_PERFORMANCE"):
         params["trial_params"] = json.dumps({"graduation_strategy": d["trial"]})
+    # Место (ID страницы Facebook с адресом). Не примут место — рилс всё равно выйдет, просто без него.
+    location_used, location_error = None, None
+    if d.get("location_id"):
+        params["location_id"] = str(d["location_id"])
+        location_used = params["location_id"]
     async with httpx.AsyncClient(timeout=120.0) as c:
         r = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", data=params, headers=AUTH_HEADERS)
+        if r.status_code != 200 and "location_id" in params:
+            location_used, location_error = None, r.text[:400]
+            logger.warning("Рилс: место не принято, пробую без него: %s", location_error)
+            params.pop("location_id")
+            r = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", data=params, headers=AUTH_HEADERS)
         if r.status_code != 200:
             logger.error("Рилс: контейнер не создан: %s", r.text[:500])
             return JSONResponse({"ok": False, "step": "container", "error": r.text[:800]}, status_code=400)
@@ -1051,7 +1061,7 @@ async def reels_publish(request: Request):
                 return JSONResponse({"ok": False, "step": "processing", "container": cid, "status": status}, status_code=400)
         if d.get("dry_run"):
             # Проверка без публикации: контейнер создан и обработан, не публикуем (сам истечёт через 24 ч)
-            return {"ok": True, "dry_run": True, "container": cid}
+            return {"ok": True, "dry_run": True, "container": cid, "location_id": location_used, "location_error": location_error}
         p = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish", data={"creation_id": cid}, headers=AUTH_HEADERS)
         if p.status_code != 200:
             logger.error("Рилс: публикация не удалась: %s", p.text[:500])
@@ -1060,7 +1070,7 @@ async def reels_publish(request: Request):
         q = await c.get(f"{GRAPH_API_BASE}/{mid}", params={"fields": "permalink"}, headers=AUTH_HEADERS)
         link = q.json().get("permalink") if q.status_code == 200 else None
         logger.info("Рилс опубликован: %s %s (trial=%s)", mid, link, d.get("trial"))
-        return {"ok": True, "media_id": mid, "permalink": link, "trial": d.get("trial")}
+        return {"ok": True, "media_id": mid, "permalink": link, "trial": d.get("trial"), "location_id": location_used, "location_error": location_error}
 
 
 # ---------------------------------------------------------------------------
