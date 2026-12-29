@@ -512,16 +512,12 @@ async def handle_direct_message(event: dict):
     # (хоть месяц назад), повторно он не придёт, сколько бы раз человек
     # ни писал триггерное слово снова.
     cooldown_key = f"{sender_id}:{group}"
-    if cooldown_key in _in_flight:
+    lock = cooldown_key.rsplit(":", 1)[0] + (":link" if group in SAME_LINK_GROUPS else f":{group}")
+    if lock in _in_flight:
         return
-    _in_flight.add(cooldown_key)
+    _in_flight.add(lock)
     try:
-        # Человек сам написал в личку кодовое слово — отвечаем и повторно, но не чаще
-        # раза в час: прошлый ответ мог не дойти. Остальные темы — один раз, как раньше.
-        if is_code_word(group, text):
-            if is_on_cooldown(f"dm:{cooldown_key}"):
-                return
-        elif await already_sent_trigger_group(cooldown_key):
+        if await already_got_link(sender_id, group):
             logger.info("Пользователю %s уже отправляли сообщение по теме %s ранее, повторно не шлём", sender_id, group)
             return
         if group in TRIAL_GROUPS:
@@ -529,18 +525,24 @@ async def handle_direct_message(event: dict):
         await send_typing_indicator(sender_id)
         ok, err = await send_with_retry({"id": sender_id}, build_dm_message(group))
         if ok:
-            mark_replied(f"dm:{cooldown_key}")
             await mark_trigger_group_sent(cooldown_key)
         else:
             await alert_not_delivered(None, sender_id, text, err)
     finally:
-        _in_flight.discard(cooldown_key)
+        _in_flight.discard(lock)
 
 
-def is_code_word(group: str, text: str) -> bool:
-    if group in TRIAL_GROUPS or group == "demo":
-        return True
-    return bool(re.fullmatch(r"\W*(хочу\s+|пройти\s+)?тест\W*", text.lower()))
+# Темы, которые ведут на одну и ту же ссылку (тест). Получил по одному слову —
+# по другому слову из этой же группы ссылка повторно не приходит (Влад, 30.12.2026).
+SAME_LINK_GROUPS = ("poslanie", "sposobnosti")
+
+
+async def already_got_link(user_id: str, group: str) -> bool:
+    groups = SAME_LINK_GROUPS if group in SAME_LINK_GROUPS else (group,)
+    for g in groups:
+        if await already_sent_trigger_group(f"{user_id}:{g}"):
+            return True
+    return False
 
 
 async def send_with_retry(recipient: dict, message: dict) -> tuple:
@@ -715,13 +717,14 @@ async def handle_comment(value: dict):
     # в час — повторный комментарий/сообщение с тем же триггером после
     # уже отправленного ответа игнорируется.
     cooldown_key = f"{from_user}:{group}"
-    if await already_sent_trigger_group(cooldown_key):
+    if await already_got_link(from_user, group):
         logger.info("Пользователю %s уже отправляли ответ по теме %s ранее, повторно не отвечаем", from_user, group)
         return
 
-    if cooldown_key in _in_flight:
+    lock = cooldown_key.rsplit(":", 1)[0] + (":link" if group in SAME_LINK_GROUPS else f":{group}")
+    if lock in _in_flight:
         return
-    _in_flight.add(cooldown_key)
+    _in_flight.add(lock)
     try:
         if group in TRIAL_GROUPS:
             await trial_remember(from_user, from_username, group)
@@ -736,7 +739,7 @@ async def handle_comment(value: dict):
         else:
             await alert_not_delivered(from_username, from_user, text, err)
     finally:
-        _in_flight.discard(cooldown_key)
+        _in_flight.discard(lock)
 
 
 def build_comment_reply(incoming_text: str, username: str | None = None, group: str | None = None) -> str:
@@ -804,7 +807,7 @@ async def health():
     # алерт). Не забудьте выключить после теста.
     if os.getenv("FORCE_HEALTH_DOWN", "").lower() == "true":
         return Response(status_code=500, content='{"status":"forced_down_for_testing"}')
-    return {"status": "ok", "version": "2026-12-30-lichka"}
+    return {"status": "ok", "version": "2026-12-30-lichka-2"}
 
 
 # ---------------------------------------------------------------------------
@@ -1239,6 +1242,9 @@ async def resend_comments(request: Request):
         seen.add((uid, group))
         if await _kv("EXISTS", f"resent:{cid}") == 1:
             item["result"] = "пропуск: уже отправлено повторно"
+            continue
+        if any([await already_sent_trigger_group(f"{uid}:{g}") for g in SAME_LINK_GROUPS if group in SAME_LINK_GROUPS and g != group]):
+            item["result"] = "пропуск: эта ссылка уже приходила по другому слову"
             continue
         own = await own_reply_exists(uid)
         if own is not False:
