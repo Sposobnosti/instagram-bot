@@ -303,6 +303,19 @@ async def receive_webhook(request: Request):
     body = await request.json()
     logger.info("Получено событие: %s", body)
 
+    # Отвечаем Meta сразу, а обрабатываем в фоне: иначе при потоке комментариев
+    # ответ задерживается, и Meta начинает повторять или придерживать события.
+    task = asyncio.create_task(process_webhook(body))
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+    return Response(status_code=200)
+
+
+_bg_tasks: set = set()
+_in_flight: set = set()
+
+
+async def process_webhook(body: dict):
     try:
         for entry in body.get("entry", []):
             # --- Direct-сообщения ---
@@ -319,9 +332,6 @@ async def receive_webhook(request: Request):
         # то же самое событие повторно, что может привести к повторной
         # отправке ответов пользователю. Логируем и всё равно отвечаем 200.
         logger.error("Необработанная ошибка при обработке webhook-события: %s", e, exc_info=True)
-
-    # Meta требует ответ 200 в течение нескольких секунд
-    return Response(status_code=200)
 
 
 # ---------------------------------------------------------------------------
@@ -453,8 +463,17 @@ async def handle_direct_message(event: dict):
     sender_id = event.get("sender", {}).get("id")
     message = event.get("message", {})
 
-    # Игнорируем служебные события (эхо собственных сообщений и т.п.)
-    if not sender_id or message.get("is_echo"):
+    # Эхо собственных сообщений. Если Влад сам отправил человеку текст с кодовым
+    # словом и просьбой о почте — запоминаем, чтобы почту бот обработал сам.
+    if message.get("is_echo"):
+        to_id = (event.get("recipient") or {}).get("id")
+        etext = message.get("text") or ""
+        if to_id and "вашу почту" in etext:
+            g = match_trigger_group(etext)
+            if g in TRIAL_GROUPS and not await _trial_get(f"trial:{to_id}"):
+                await trial_remember(to_id, None, g)
+        return
+    if not sender_id:
         return
 
     # Защита от повторной доставки одного и того же webhook-события от
@@ -468,12 +487,13 @@ async def handle_direct_message(event: dict):
     if not text:
         return
 
+    if mid:
+        mark_processed(mid)  # сразу: обработка идёт в фоне, повтор не должен пройти
+
     logger.info("Новое сообщение в Direct от %s: %s", sender_id, text)
 
     # Человек отвечает почтой на сообщение про пробную практику (ПОЛЕ, СОН…)
     if await trial_handle_dm(sender_id, text):
-        if mid:
-            mark_processed(mid)
         return
 
     # Определяем, к какой группе триггеров относится текст (послание /
@@ -484,9 +504,6 @@ async def handle_direct_message(event: dict):
         logger.info("Сообщение не совпало с триггерами, пропускаем: %s", text)
         return
 
-    if mid:
-        mark_processed(mid)
-
     # Кулдаун считается отдельно для каждой темы (послание/способности/
     # чакры) — если человек уже получил ответ на "послание", это не
     # мешает ему сразу же получить ответ на "чакры" или "способности".
@@ -495,17 +512,78 @@ async def handle_direct_message(event: dict):
     # (хоть месяц назад), повторно он не придёт, сколько бы раз человек
     # ни писал триггерное слово снова.
     cooldown_key = f"{sender_id}:{group}"
-    if await already_sent_trigger_group(cooldown_key):
-        logger.info("Пользователю %s уже отправляли сообщение по теме %s ранее, повторно не шлём", sender_id, group)
+    if cooldown_key in _in_flight:
         return
+    _in_flight.add(cooldown_key)
+    try:
+        # Человек сам написал в личку кодовое слово — отвечаем и повторно, но не чаще
+        # раза в час: прошлый ответ мог не дойти. Остальные темы — один раз, как раньше.
+        if is_code_word(group, text):
+            if is_on_cooldown(f"dm:{cooldown_key}"):
+                return
+        elif await already_sent_trigger_group(cooldown_key):
+            logger.info("Пользователю %s уже отправляли сообщение по теме %s ранее, повторно не шлём", sender_id, group)
+            return
+        if group in TRIAL_GROUPS:
+            await trial_remember(sender_id, None, group)
+        await send_typing_indicator(sender_id)
+        ok, err = await send_with_retry({"id": sender_id}, build_dm_message(group))
+        if ok:
+            mark_replied(f"dm:{cooldown_key}")
+            await mark_trigger_group_sent(cooldown_key)
+        else:
+            await alert_not_delivered(None, sender_id, text, err)
+    finally:
+        _in_flight.discard(cooldown_key)
 
-    # Помечаем ДО отправки: если почти одновременно придут два сообщения с
-    # триггером, второе уже увидит отметку и не получит дубль.
-    await mark_trigger_group_sent(cooldown_key)
-    if group in TRIAL_GROUPS:
-        await trial_remember(sender_id, None, group)
-    await send_typing_indicator(sender_id)
-    await send_direct_message(sender_id, build_dm_message(group))
+
+def is_code_word(group: str, text: str) -> bool:
+    if group in TRIAL_GROUPS or group == "demo":
+        return True
+    return bool(re.fullmatch(r"\W*(хочу\s+|пройти\s+)?тест\W*", text.lower()))
+
+
+async def send_with_retry(recipient: dict, message: dict) -> tuple:
+    """Отправка в личку с повторами. Возвращает (дошло, текст ошибки)."""
+    err = ""
+    for pause in (0, 5, 30):
+        if pause:
+            await asyncio.sleep(pause)
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                r = await client.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/messages",
+                                      json={"recipient": recipient, "message": message}, headers=AUTH_HEADERS)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            err = f"сеть: {e!r}"
+            continue
+        except httpx.HTTPError as e:
+            # Запрос ушёл, ответа нет: сообщение могло дойти, повтор дал бы дубль.
+            err = f"нет ответа Instagram: {e!r}"
+            break
+        if r.status_code == 200:
+            return True, ""
+        err = r.text[:300]
+        logger.error("Личка не отправлена (%s): %s", recipient, r.text)
+        try:
+            e = r.json().get("error", {})
+        except Exception:
+            e = {}
+        # Повторяем только временные сбои и лимиты, постоянный отказ — нет смысла
+        if not (r.status_code >= 500 or r.status_code == 429 or e.get("is_transient") or e.get("code") in (1, 2, 4, 17, 32, 613)):
+            break
+    return False, err
+
+
+async def alert_not_delivered(username, user_id, text, err):
+    # Не чаще раза в 10 минут, чтобы при общем сбое не засыпать Telegram
+    if is_on_cooldown("dm_fail_alert", 600):
+        return
+    mark_replied("dm_fail_alert")
+    try:
+        who = username or await get_ig_username(user_id) or user_id
+        await send_telegram_alert(f"Instagram: сообщение в личку НЕ дошло.\nКому: @{who}\nНаписал: {text[:200]}\nПричина: {err}")
+    except Exception as e:
+        logger.error("Не удалось отправить алерт: %s", e)
 
 
 _reel_captions: dict[str, str] = {}
@@ -641,19 +719,24 @@ async def handle_comment(value: dict):
         logger.info("Пользователю %s уже отправляли ответ по теме %s ранее, повторно не отвечаем", from_user, group)
         return
 
-    await mark_trigger_group_sent(cooldown_key)
-    if group in TRIAL_GROUPS:
-        await trial_remember(from_user, from_username, group)
-    reply_text = build_comment_reply(text, from_username, group)
-    await reply_to_comment(comment_id, reply_text)
-
-    # Кроме публичного ответа под комментарием, отправляем тому же
-    # человеку полный текст в Direct — через специальный механизм Private
-    # Reply (Meta позволяет написать в личку по ID комментария, даже если
-    # переписки с этим человеком раньше не было).
-    # Если для этого слова есть текст под конкретный рилс — смотрим, под каким рилсом комментарий.
-    caption = await get_reel_caption((value.get("media") or {}).get("id")) if has_reel_text(group) else ""
-    await send_private_reply_to_comment(comment_id, build_dm_message(group, caption))
+    if cooldown_key in _in_flight:
+        return
+    _in_flight.add(cooldown_key)
+    try:
+        if group in TRIAL_GROUPS:
+            await trial_remember(from_user, from_username, group)
+        # Если для этого слова есть текст под конкретный рилс — смотрим, под каким рилсом комментарий.
+        caption = await get_reel_caption((value.get("media") or {}).get("id")) if has_reel_text(group) else ""
+        # Сначала личка (Private Reply по ID комментария), и только если дошло —
+        # пишем под комментарием «ответил в личку» и запоминаем, что человек получил.
+        ok, err = await send_with_retry({"comment_id": comment_id}, build_dm_message(group, caption))
+        if ok:
+            await mark_trigger_group_sent(cooldown_key)
+            await reply_to_comment(comment_id, build_comment_reply(text, from_username, group))
+        else:
+            await alert_not_delivered(from_username, from_user, text, err)
+    finally:
+        _in_flight.discard(cooldown_key)
 
 
 def build_comment_reply(incoming_text: str, username: str | None = None, group: str | None = None) -> str:
@@ -721,7 +804,7 @@ async def health():
     # алерт). Не забудьте выключить после теста.
     if os.getenv("FORCE_HEALTH_DOWN", "").lower() == "true":
         return Response(status_code=500, content='{"status":"forced_down_for_testing"}')
-    return {"status": "ok", "version": "2026-12-29-mesto"}
+    return {"status": "ok", "version": "2026-12-30-lichka"}
 
 
 # ---------------------------------------------------------------------------
@@ -1099,3 +1182,78 @@ async def reels_stats(request: Request, limit: int = 30):
                     item["insights_error"] = q.text[:200]
             out.append(item)
     return {"ok": True, "media": out}
+
+
+# ---------------------------------------------------------------------------
+# Повторная личка по комментариям, на которые Private Reply не дошёл (например,
+# был выключен доступ к сообщениям). Instagram принимает такой ответ 7 дней.
+# dry_run=true — только показать, что было бы отправлено.
+# ---------------------------------------------------------------------------
+async def own_reply_exists(user_id: str) -> bool | None:
+    """Есть ли в переписке с человеком сообщение от нас за последние 3 дня.
+    None — переписку прочитать не удалось."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            r = await client.get(f"{GRAPH_API_BASE}/me/conversations",
+                                 params={"platform": "instagram", "user_id": user_id,
+                                         "fields": "messages.limit(20){from,created_time}"}, headers=AUTH_HEADERS)
+        if r.status_code != 200:
+            logger.error("Переписка не прочитана: %s", r.text[:300])
+            return None
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3 * 86400))
+        for conv in r.json().get("data", []):
+            for m in (conv.get("messages") or {}).get("data", []):
+                if (m.get("from") or {}).get("id") != user_id and (m.get("created_time") or "") >= since:
+                    return True
+        return False
+    except Exception as e:
+        logger.error("Переписка не прочитана: %s", e)
+        return None
+
+
+@app.post("/admin/resend-comments")
+async def resend_comments(request: Request):
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    d = await request.json()
+    out, seen = [], set()
+    for cid in d.get("ids", [])[:50]:
+        item = {"id": cid}
+        out.append(item)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get(f"{GRAPH_API_BASE}/{cid}", params={"fields": "text,username,from,media,timestamp"}, headers=AUTH_HEADERS)
+        if r.status_code != 200:
+            item["result"] = "нет комментария: " + r.text[:150]
+            continue
+        c = r.json()
+        frm = c.get("from") or {}
+        uid, un, text = frm.get("id"), frm.get("username") or c.get("username"), c.get("text") or ""
+        group = match_trigger_group(text)
+        item.update(user=un, uid=uid, text=text[:100], group=group, at=c.get("timestamp"))
+        if not group or not uid:
+            item["result"] = "пропуск: нет слова или человека"
+            continue
+        if (uid, group) in seen:
+            item["result"] = "пропуск: повтор"
+            continue
+        seen.add((uid, group))
+        if await _kv("EXISTS", f"resent:{cid}") == 1:
+            item["result"] = "пропуск: уже отправлено повторно"
+            continue
+        own = await own_reply_exists(uid)
+        if own is not False:
+            item["result"] = "пропуск: ему уже писали" if own else "пропуск: переписка не прочитана"
+            continue
+        if d.get("dry_run", True):
+            item["result"] = "будет отправлено"
+            continue
+        if group in TRIAL_GROUPS:
+            await trial_remember(uid, un, group)
+        caption = await get_reel_caption((c.get("media") or {}).get("id")) if has_reel_text(group) else ""
+        ok, err = await send_with_retry({"comment_id": cid}, build_dm_message(group, caption))
+        if ok:
+            await _kv("SET", f"resent:{cid}", int(time.time()))
+            await mark_trigger_group_sent(f"{uid}:{group}")
+        item["result"] = "отправлено" if ok else "ошибка: " + err
+        await asyncio.sleep(2)
+    return {"ok": True, "items": out}
