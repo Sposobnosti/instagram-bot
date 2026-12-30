@@ -807,7 +807,7 @@ async def health():
     # алерт). Не забудьте выключить после теста.
     if os.getenv("FORCE_HEALTH_DOWN", "").lower() == "true":
         return Response(status_code=500, content='{"status":"forced_down_for_testing"}')
-    return {"status": "ok", "version": "2026-12-30-lichka-2"}
+    return {"status": "ok", "version": "2026-12-31-muzyka-1"}
 
 
 # ---------------------------------------------------------------------------
@@ -1052,6 +1052,7 @@ async def check_uptime(request: Request):
         # Токен ещё жив — пробуем заранее продлить его, пока не поздно,
         # чтобы вообще не доходить до ситуации "токен умер".
         await maybe_refresh_ig_token()
+    await check_music_token()
 
     if not UPTIMEROBOT_API_KEY:
         logger.warning("UPTIMEROBOT_API_KEY не настроен, проверка пропущена")
@@ -1100,6 +1101,48 @@ async def check_uptime(request: Request):
 # /root/reels/publisher.py раз в 5 минут вызывает этот эндпоинт.
 # Защита — тот же общий ключ, что и для пробных практик (X-Trial-Key).
 # ---------------------------------------------------------------------------
+# Музыка из библиотеки Instagram доступна только через вход Facebook (graph.facebook.com),
+# поэтому рилс с музыкой идёт по отдельному ключу FB_MUSIC_TOKEN. Нет ключа или музыка не
+# встала: рилс с голосом выходит без неё, рилс с audio.required=true не выходит (ошибка "audio").
+FB_MUSIC_TOKEN = os.getenv("FB_MUSIC_TOKEN", "").strip()
+FB_GRAPH_BASE = "https://graph.facebook.com/v25.0"
+FB_IG_USER_ID = os.getenv("FB_IG_USER_ID", "17841477654304893")
+
+
+def _vol(v, default: int) -> int:
+    try:
+        return max(1, min(100, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+async def _reel_container(c, base: str, uid: str, headers: dict, params: dict, wait: int = 900) -> dict:
+    """Создаёт контейнер рилса и ждёт обработки. Ничего не публикует."""
+    params = dict(params)
+    location_used, location_error = params.get("location_id"), None
+    r = await c.post(f"{base}/{uid}/media", data=params, headers=headers)
+    if r.status_code != 200 and "location_id" in params:
+        location_used, location_error = None, r.text[:400]
+        logger.warning("Рилс: место не принято, пробую без него: %s", location_error)
+        params.pop("location_id")
+        r = await c.post(f"{base}/{uid}/media", data=params, headers=headers)
+    if r.status_code != 200:
+        logger.error("Рилс: контейнер не создан: %s", r.text[:500])
+        return {"ok": False, "step": "container", "error": r.text[:800]}
+    cid = r.json().get("id")
+    deadline = time.time() + wait
+    while True:
+        await asyncio.sleep(10)
+        s = await c.get(f"{base}/{cid}", params={"fields": "status_code,status"}, headers=headers)
+        status = s.json() if s.status_code == 200 else {"http": s.status_code, "body": s.text[:300]}
+        sc = status.get("status_code")
+        if sc == "FINISHED":
+            return {"ok": True, "container": cid, "location_id": location_used, "location_error": location_error}
+        if sc in ("ERROR", "EXPIRED") or time.time() > deadline:
+            logger.error("Рилс: обработка не удалась: %s", status)
+            return {"ok": False, "step": "processing", "container": cid, "status": status}
+
+
 @app.post("/reels/publish")
 async def reels_publish(request: Request):
     if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
@@ -1118,45 +1161,115 @@ async def reels_publish(request: Request):
     if d.get("trial") in ("MANUAL", "SS_PERFORMANCE"):
         params["trial_params"] = json.dumps({"graduation_strategy": d["trial"]})
     # Место (ID страницы Facebook с адресом). Не примут место — рилс всё равно выйдет, просто без него.
-    location_used, location_error = None, None
     if d.get("location_id"):
         params["location_id"] = str(d["location_id"])
-        location_used = params["location_id"]
+    audio = d.get("audio") or {}
+    audio_used, audio_error, box = None, None, None
+    base, uid, headers = GRAPH_API_BASE, IG_USER_ID, AUTH_HEADERS
     async with httpx.AsyncClient(timeout=120.0) as c:
-        r = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", data=params, headers=AUTH_HEADERS)
-        if r.status_code != 200 and "location_id" in params:
-            location_used, location_error = None, r.text[:400]
-            logger.warning("Рилс: место не принято, пробую без него: %s", location_error)
-            params.pop("location_id")
-            r = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", data=params, headers=AUTH_HEADERS)
-        if r.status_code != 200:
-            logger.error("Рилс: контейнер не создан: %s", r.text[:500])
-            return JSONResponse({"ok": False, "step": "container", "error": r.text[:800]}, status_code=400)
-        cid = r.json().get("id")
-        deadline = time.time() + 900
-        status = {}
-        while True:
-            await asyncio.sleep(10)
-            s = await c.get(f"{GRAPH_API_BASE}/{cid}", params={"fields": "status_code,status"}, headers=AUTH_HEADERS)
-            status = s.json() if s.status_code == 200 else {"http": s.status_code, "body": s.text[:300]}
-            sc = status.get("status_code")
-            if sc == "FINISHED":
-                break
-            if sc in ("ERROR", "EXPIRED") or time.time() > deadline:
-                logger.error("Рилс: обработка не удалась: %s", status)
-                return JSONResponse({"ok": False, "step": "processing", "container": cid, "status": status}, status_code=400)
+        if audio.get("audio_id"):
+            if not FB_MUSIC_TOKEN:
+                audio_error = "нет ключа FB_MUSIC_TOKEN"
+            else:
+                fb_headers = {"Authorization": f"Bearer {FB_MUSIC_TOKEN}"}
+                conf = {"audio_id": str(audio["audio_id"]), "audio_volume": _vol(audio.get("audio_volume"), 12),
+                        "video_volume": _vol(audio.get("video_volume"), 100)}
+                try:
+                    box = await _reel_container(c, FB_GRAPH_BASE, FB_IG_USER_ID, fb_headers,
+                                                {**params, "audio_configuration": json.dumps(conf)}, wait=300)
+                except httpx.HTTPError as e:
+                    box = {"ok": False, "step": "container", "error": f"сеть: {type(e).__name__}"}
+                if box["ok"]:
+                    audio_used, base, uid, headers = conf, FB_GRAPH_BASE, FB_IG_USER_ID, fb_headers
+                else:
+                    audio_error = str(box.get("error") or box.get("status"))[:400]
+                    box = None
+            if audio_error:
+                logger.warning("Рилс: музыка не встала: %s", audio_error)
+                if audio.get("required"):
+                    return JSONResponse({"ok": False, "step": "audio", "error": audio_error}, status_code=400)
+        if box is None:
+            box = await _reel_container(c, base, uid, headers, params)
+            if not box["ok"]:
+                return JSONResponse(box, status_code=400)
+        cid = box["container"]
+        extra = {"location_id": box["location_id"], "location_error": box["location_error"],
+                 "audio": audio_used, "audio_error": audio_error}
         if d.get("dry_run"):
             # Проверка без публикации: контейнер создан и обработан, не публикуем (сам истечёт через 24 ч)
-            return {"ok": True, "dry_run": True, "container": cid, "location_id": location_used, "location_error": location_error}
-        p = await c.post(f"{GRAPH_API_BASE}/{IG_USER_ID}/media_publish", data={"creation_id": cid}, headers=AUTH_HEADERS)
+            return {"ok": True, "dry_run": True, "container": cid, **extra}
+        p = await c.post(f"{base}/{uid}/media_publish", data={"creation_id": cid}, headers=headers)
         if p.status_code != 200:
             logger.error("Рилс: публикация не удалась: %s", p.text[:500])
             return JSONResponse({"ok": False, "step": "publish", "container": cid, "error": p.text[:800]}, status_code=400)
         mid = p.json().get("id")
-        q = await c.get(f"{GRAPH_API_BASE}/{mid}", params={"fields": "permalink"}, headers=AUTH_HEADERS)
+        q = await c.get(f"{base}/{mid}", params={"fields": "permalink"}, headers=headers)
         link = q.json().get("permalink") if q.status_code == 200 else None
-        logger.info("Рилс опубликован: %s %s (trial=%s)", mid, link, d.get("trial"))
-        return {"ok": True, "media_id": mid, "permalink": link, "trial": d.get("trial"), "location_id": location_used, "location_error": location_error}
+        logger.info("Рилс опубликован: %s %s (trial=%s, музыка=%s)", mid, link, d.get("trial"), audio_used)
+        return {"ok": True, "media_id": mid, "permalink": link, "trial": d.get("trial"), **extra}
+
+
+@app.get("/reels/audio")
+async def reels_audio(request: Request, q: str = "", type: str = "music"):
+    """Поиск песен для рилсов (только чтение). Без q — что сейчас популярно."""
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    if not FB_MUSIC_TOKEN:
+        return JSONResponse({"ok": False, "error": "нет ключа FB_MUSIC_TOKEN"}, status_code=400)
+    params = {"audio_type": "original_sound" if type == "original_sound" else "music", "user_id": FB_IG_USER_ID}
+    if q:
+        params["search_query"] = q
+    async with httpx.AsyncClient(timeout=30.0) as c:
+        r = await c.get(f"{FB_GRAPH_BASE}/ig_audio", params=params, headers={"Authorization": f"Bearer {FB_MUSIC_TOKEN}"})
+    if r.status_code != 200:
+        return JSONResponse({"ok": False, "error": r.text[:600]}, status_code=400)
+    keys = ("audio_id", "title", "display_artist", "ig_username", "duration_in_ms", "audio_type", "download_url")
+    return {"ok": True, "audio": [{k: x.get(k) for k in keys if x.get(k)} for x in r.json().get("audio", [])]}
+
+
+@app.get("/admin/status")
+async def admin_status(request: Request):
+    """Работает ли личка и до какого дня жив ключ музыки. Переписку не показывает."""
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    async with httpx.AsyncClient(timeout=30.0) as c:
+        r = await c.get(f"{GRAPH_API_BASE}/me/conversations", params={"platform": "instagram", "limit": 1}, headers=AUTH_HEADERS)
+    out = {"direct_ok": r.status_code == 200}
+    if r.status_code != 200:
+        out["direct_error"] = r.text[:400]
+    out["music"] = await music_token_info()
+    return out
+
+
+async def music_token_info() -> dict:
+    if not FB_MUSIC_TOKEN:
+        return {"set": False}
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.get(f"{FB_GRAPH_BASE}/debug_token", params={"input_token": FB_MUSIC_TOKEN},
+                            headers={"Authorization": f"Bearer {FB_MUSIC_TOKEN}"})
+        x = r.json()
+        if r.status_code != 200:
+            code = (x.get("error") or {}).get("code")
+            return {"set": True, "valid": False if code == 190 else None, "error": r.text[:300]}
+        x = x.get("data", {})
+        exp = [t for t in (x.get("expires_at"), x.get("data_access_expires_at")) if t]
+        return {"set": True, "valid": x.get("is_valid"), "days_left": int((min(exp) - time.time()) // 86400) if exp else None,
+                "scopes": x.get("scopes")}
+    except Exception as e:
+        return {"set": True, "valid": None, "error": type(e).__name__}
+
+
+async def check_music_token():
+    """Раз в сутки: предупредить Влада, если ключ музыки умер или кончается в ближайшую неделю."""
+    if not FB_MUSIC_TOKEN or is_on_cooldown("music_token_check", cooldown_seconds=86400):
+        return
+    mark_replied("music_token_check")
+    i = await music_token_info()
+    left = i.get("days_left")
+    if i.get("valid") is False or (left is not None and left <= 7):
+        state = "не работает" if i.get("valid") is False else f"закончится через {left} дн."
+        await send_telegram_alert(f"Ключ музыки для рилсов {state}. Рилсы с голосом выйдут без музыки. Напишите Claude: «обнови ключ музыки».")
 
 
 # ---------------------------------------------------------------------------
