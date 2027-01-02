@@ -1300,6 +1300,43 @@ async def reels_stats(request: Request, limit: int = 30):
     return {"ok": True, "media": out}
 
 
+@app.get("/account/stats")
+async def account_stats(request: Request):
+    """Аудитория для раздела «Рост» в «Потоке»: подписчики, кто и откуда, охват по дням.
+    Только чтение. Ключ тот же, что у /reels/stats."""
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    out = {"ok": True, "errors": {}}
+    async with httpx.AsyncClient(timeout=60.0) as c:
+        r = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}", params={"fields": "followers_count,media_count,username"}, headers=AUTH_HEADERS)
+        if r.status_code == 200:
+            out.update({k: r.json().get(k) for k in ("followers_count", "media_count", "username")})
+        else:
+            out["errors"]["profile"] = r.text[:300]
+        demo = {}
+        for b in ("age", "gender", "city", "country"):
+            q = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}/insights",
+                            params={"metric": "follower_demographics", "period": "lifetime", "metric_type": "total_value", "breakdown": b},
+                            headers=AUTH_HEADERS)
+            if q.status_code != 200:
+                out["errors"]["demo_" + b] = q.text[:300]
+                continue
+            rows = {}
+            for x in q.json().get("data", []):
+                for bd in ((x.get("total_value") or {}).get("breakdowns") or []):
+                    for res in bd.get("results") or []:
+                        key = ",".join(res.get("dimension_values") or [])
+                        rows[key] = res.get("value")
+            demo[b] = rows
+        out["demographics"] = demo
+        q = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}/insights", params={"metric": "reach,follower_count", "period": "day"}, headers=AUTH_HEADERS)
+        if q.status_code == 200:
+            out["daily"] = {x["name"]: [{"d": (v.get("end_time") or "")[:10], "v": v.get("value")} for v in x.get("values") or []] for x in q.json().get("data", [])}
+        else:
+            out["errors"]["daily"] = q.text[:300]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Повторная личка по комментариям, на которые Private Reply не дошёл (например,
 # был выключен доступ к сообщениям). Instagram принимает такой ответ 7 дней.
