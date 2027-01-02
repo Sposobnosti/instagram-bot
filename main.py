@@ -1300,6 +1300,34 @@ async def reels_stats(request: Request, limit: int = 30):
     return {"ok": True, "media": out}
 
 
+@app.get("/account/posts")
+async def account_posts(request: Request):
+    """Подписи своих постов целиком: «Поток» учится по ним стилю. Только чтение."""
+    if not SITE_TRIAL_KEY or request.headers.get("X-Trial-Key") != SITE_TRIAL_KEY:
+        return Response(status_code=403)
+    out, name, after = [], "", None
+    async with httpx.AsyncClient(timeout=60.0) as c:
+        r = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}", params={"fields": "username"}, headers=AUTH_HEADERS)
+        if r.status_code == 200:
+            name = r.json().get("username") or ""
+        for _ in range(5):
+            q = {"fields": "caption,timestamp", "limit": 100}
+            if after:
+                q["after"] = after
+            r = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}/media", params=q, headers=AUTH_HEADERS)
+            if r.status_code != 200:
+                if out:
+                    break
+                return JSONResponse({"ok": False, "error": r.text[:300]}, status_code=400)
+            d = r.json()
+            out += [{"timestamp": m.get("timestamp"), "caption": m["caption"]} for m in d.get("data", []) if m.get("caption")]
+            pg = d.get("paging") or {}
+            after = (pg.get("cursors") or {}).get("after") if pg.get("next") else None
+            if not after:
+                break
+    return {"ok": True, "username": name, "posts": out}
+
+
 @app.get("/account/stats")
 async def account_stats(request: Request):
     """Аудитория для раздела «Рост» в «Потоке»: подписчики, кто и откуда, охват по дням.
