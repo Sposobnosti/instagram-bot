@@ -1329,7 +1329,7 @@ async def account_stats(request: Request):
                         rows[key] = res.get("value")
             demo[b] = rows
         out["demographics"] = demo
-        q = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}/insights", params={"metric": "reach,follower_count", "period": "day"}, headers=AUTH_HEADERS)
+        q = await c.get(f"{GRAPH_API_BASE}/{IG_USER_ID}/insights", params={"metric": "reach,follower_count", "period": "day", "since": int(time.time()) - 29 * 86400, "until": int(time.time())}, headers=AUTH_HEADERS)
         if q.status_code == 200:
             out["daily"] = {x["name"]: [{"d": (v.get("end_time") or "")[:10], "v": v.get("value")} for v in x.get("values") or []] for x in q.json().get("data", [])}
         else:
